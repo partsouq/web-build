@@ -31,6 +31,11 @@ let page, build = null, popupError = null;
 
 function log(...a) { console.log(new Date().toISOString().slice(11, 19), ...a); }
 
+// The project's section menu: a <nav> in the old look, <aside class="qbp-menu"> in style B (live since 26 Nov).
+// Waiting for a <nav> only is why every run failed at "Create a project" after style B went live,
+// although the project was created (POST /projects 201) and opened.
+function projectMenu() { return page.locator("nav, aside.qbp-menu"); }
+
 async function shot(name) { try { await page.screenshot({ path: path.join(SHOTS, name + ".png") }); } catch (_) {} }
 
 // An error pop-up while the robot works is a failure of that step.
@@ -169,14 +174,14 @@ async function report(ok, failedStep, message) {
       await page.getByText(PROJECT).first().waitFor({ timeout: 30000 });
       await closePops();
       // open it if the app stayed on the list
-      if (!(await page.locator("nav", { hasText: "Drawings & Upload" }).count())) {
+      if (!(await projectMenu().filter({ hasText: /Drawings & Upload/i }).count())) {
         await page.getByText(PROJECT).first().click().catch(() => {});
       }
-      await page.locator("nav").getByText("Drawings & Upload").first().waitFor({ timeout: 30000 });
+      await projectMenu().getByText("Drawings & Upload").first().waitFor({ timeout: 30000 });
     });
 
     await step("Upload a drawing", async () => {
-      await page.locator("nav").getByText("Drawings & Upload").first().click();
+      await projectMenu().getByText("Drawings & Upload").first().click();
       await page.getByText("ELV & Security", { exact: true }).first().click({ timeout: 20000 });
       await page.locator('input[type="file"]').first().setInputFiles(DRAWING);
       await page.locator("button", { hasText: /^Upload \d/ }).first().click();
@@ -235,7 +240,7 @@ async function report(ok, failedStep, message) {
     }
 
     if (process.env.ROBOT_SKIP !== "spec") await step("Upload a specification", async () => {
-      await page.locator("nav").getByText("Specification", { exact: true }).first().click();
+      await projectMenu().getByText("Specification", { exact: true }).first().click();
       await page.getByText("Upload the project specification").first().waitFor({ timeout: 30000 });
       await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});   // the page finishes loading first
       await page.locator("label", { hasText: "Upload specification" }).first().locator('input[type="file"]').setInputFiles(SPEC);
@@ -243,13 +248,13 @@ async function report(ok, failedStep, message) {
     });
 
     await step("Open the BOQ page", async () => {
-      await page.locator("nav").getByText("AI Take-off & BOQ").first().click();
+      await projectMenu().getByText("AI Take-off & BOQ").first().click();
       await page.waitForTimeout(4000);
       if (await page.getByText(/Could not load|Something went wrong/i).count()) throw new Error("BOQ page shows an error");
     });
 
     await step("Open Manual Take-off", async () => {
-      await page.locator("nav").getByText("Manual Take-off").first().click();
+      await projectMenu().getByText("Manual Take-off").first().click();
       // The drawing chooser is a list box; its first option is not "visible" text, so wait for the list itself.
       await page.locator("select").filter({ has: page.locator("option", { hasText: "Choose the drawing for this floor" }) }).first().waitFor({ timeout: 30000 });
     });
@@ -303,8 +308,9 @@ async function report(ok, failedStep, message) {
     await closePops(); await hideActivity();
     if (!(await page.getByRole("button", { name: "Delete", exact: true }).count()) || !(await page.getByText(name).count())) {
       await page.goto(BASE, { waitUntil: "domcontentloaded" });
-      await page.getByText(/Where are you working today|What needs you/).first().waitFor({ timeout: 45000 });
-      await page.locator("button.qb-t-projects").or(page.getByText("Open projects")).first().click();
+      // the app may reopen the projects list instead of the home page after a reload
+      await page.getByText(/Where are you working today|What needs you|Every project you are working on/).first().waitFor({ timeout: 45000 });
+      if (!(await page.getByText("Every project you are working on").count())) await page.locator("button.qb-t-projects").or(page.getByText("Open projects")).first().click();
       const card = page.getByText(name).first();
       if (!(await card.count())) { await page.waitForTimeout(3000); }
       if (!(await card.count())) return false;          // nothing to delete
@@ -329,8 +335,9 @@ async function report(ok, failedStep, message) {
     // leftovers from a run that stopped half-way
     for (let i = 0; i < 5; i++) {
       await page.goto(BASE, { waitUntil: "domcontentloaded" });
-      await page.getByText(/Where are you working today|What needs you/).first().waitFor({ timeout: 45000 });
-      await page.locator("button.qb-t-projects").or(page.getByText("Open projects")).first().click(); await page.waitForTimeout(2500);
+      // the app may reopen the projects list instead of the home page after a reload
+      await page.getByText(/Where are you working today|What needs you|Every project you are working on/).first().waitFor({ timeout: 45000 });
+      if (!(await page.getByText("Every project you are working on").count())) await page.locator("button.qb-t-projects").or(page.getByText("Open projects")).first().click(); await page.waitForTimeout(2500);
       const left = page.getByText(/^ROBOT TEST \d{4}-\d{2}-\d{2}/).first();
       if (!(await left.count())) break;
       const name = (await left.innerText()).trim();
