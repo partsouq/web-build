@@ -84,3 +84,29 @@ def test_plan_outside_every_viewport_gets_its_own_page_first(tmp_path):
     assert rep["model_fallback"] is True
     assert [p["name"] for p in rep["pages"]] == ["Model", "Sheet 1"]
     assert all(v["inside"] == 0 for v in rep["viewports"])
+
+
+def _grid_plan(ox, oy, n=12, size=100, owner="1F"):
+    """A plan-like block of lines: n x n small squares, size units across, at (ox, oy)."""
+    out, step = [], size / n
+    for i in range(n):
+        for j in range(n):
+            x, y = ox + i * step, oy + j * step
+            out += [line(x, y, x + step * 0.6, y, owner), line(x, y, x, y + step * 0.6, owner)]
+    return out
+
+
+def test_several_drawings_in_model_space_get_a_page_each(tmp_path):
+    """10 Dec 2026: three floor plans side by side in model space came out as one thin strip,
+    each plan too small to read. Each drawing now gets its own page."""
+    ents = _grid_plan(0, 0) + _grid_plan(1000, 0) + _grid_plan(2000, 0)
+    rep = run(tmp_path, drawing(ents))
+    assert len(rep["pages"]) == 3
+    for p in rep["pages"]:
+        assert p["width_mm"] == 841 and p["height_mm"] > 700   # each plan fills its own A1 page
+
+
+def test_one_drawing_with_a_stray_object_stays_one_page(tmp_path):
+    ents = _grid_plan(0, 0) + [line(90000, 90000, 90001, 90001)]
+    rep = run(tmp_path, drawing(ents))
+    assert len(rep["pages"]) == 1 and rep["pages"][0]["height_mm"] > 700
