@@ -443,12 +443,61 @@ def robust_box(pts):
 
 
 # ---------------------------------------------------------------- pages
-def model_page(doc, dw, report):
-    ents = dw.by_owner.get(dw.model_handle, [])
-    pts = []; collect_points(dw, ents, M(), pts)
-    box = robust_box(pts)
-    if not box: return False
+def _entity_boxes(dw, ents):
+    """Each top-level model-space object with its own box, and all points together."""
+    boxes, pts = [], []
+    for e in ents:
+        q = []; collect_points(dw, [e], M(), q)
+        if not q:                      # hatches, dimensions, splines...: no box, so drawn on every page
+            boxes.append((e, None)); continue
+        xs = [a for a, _ in q]; ys = [b for _, b in q]
+        boxes.append((e, (min(xs), min(ys), max(xs), max(ys))))
+        pts += q
+        if len(pts) > 400000: pts = pts[::2]
+    return boxes, pts
+
+
+def drawing_groups(pts, box):
+    """10 Dec 2026: many DWGs keep several drawings side by side in model space (floors, legends,
+    schematics). On one A1 page each plan became too small to read ("only small coloured line-work").
+    Returns the separate drawings (each a box), biggest share first; one group = one drawing."""
     x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    g = max(w, h) / 150.0
+    if g <= 0: return [box]
+    cells = {}
+    for x, y in pts:
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            k = (int((x - x0) / g), int((y - y0) / g)); cells[k] = cells.get(k, 0) + 1
+    seen, groups = set(), []
+    for start in cells:
+        if start in seen: continue
+        stack, members = [start], []
+        seen.add(start)
+        while stack:
+            c = stack.pop(); members.append(c)
+            for dx in (-2, -1, 0, 1, 2):
+                for dy in (-2, -1, 0, 1, 2):
+                    n = (c[0] + dx, c[1] + dy)
+                    if n in cells and n not in seen:
+                        seen.add(n); stack.append(n)
+        cnt = sum(cells[c] for c in members)
+        gx = [c[0] for c in members]; gy = [c[1] for c in members]
+        groups.append((cnt, (x0 + min(gx) * g, y0 + min(gy) * g, x0 + (max(gx) + 1) * g, y0 + (max(gy) + 1) * g)))
+    total = sum(c for c, _ in groups) or 1
+    groups.sort(key=lambda t: -t[0])
+    if total < 500: return [box]                      # a small drawing is never split
+    big = [b for c, b in groups if c >= max(0.03 * total, 150)]
+    if len(big) < 2 or groups[0][0] >= 0.85 * total:
+        return [box]
+    return big[:12]
+
+
+def _page_for(doc, dw, boxes, box, report, name):
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    pad = 0.02 * max(w, h)
+    x0, y0, x1, y1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
     w, h = x1 - x0, y1 - y0
     long_mm = 841.0  # A1
     if w >= h: pw, ph = long_mm, max(200.0, long_mm * h / w)
@@ -458,10 +507,27 @@ def model_page(doc, dw, report):
     page = doc.new_page(width=pw * MM, height=ph * MM)
     ox = margin + ((pw - 2 * margin) - w * s) / 2; oy = margin + ((ph - 2 * margin) - h * s) / 2
     to_page = lambda x, y: ((ox + (x - x0) * s) * MM, (ph - (oy + (y - y0) * s)) * MM)
-    p = Painter(page, to_page); p.unit_scale = s * MM
+    ents = [e for e, bb in boxes if bb is None or (bb[2] >= x0 and bb[0] <= x1 and bb[3] >= y0 and bb[1] <= y1)]
+    p = Painter(page, to_page, clip=page.rect); p.unit_scale = s * MM
     draw_entities(dw, ents, M(), p, (0, 0, 0), 0)
     p.flush()
-    report["pages"].append({"name": "Model", "width_mm": round(pw), "height_mm": round(ph), "mm_per_unit": s})
+    report["pages"].append({"name": name, "width_mm": round(pw), "height_mm": round(ph), "mm_per_unit": s})
+
+
+def model_page(doc, dw, report):
+    ents = dw.by_owner.get(dw.model_handle, [])
+    boxes, pts = _entity_boxes(dw, ents)
+    box = robust_box(pts)
+    if not box: return False
+    groups = drawing_groups(pts, box)
+    if len(groups) == 1:
+        _page_for(doc, dw, [(e, None) for e in ents], groups[0], report, "Model")   # one drawing: everything, as before
+    else:
+        # top to bottom, then left to right, like reading the sheet
+        groups.sort(key=lambda b: (-round(b[3] / max(1e-9, (box[3] - box[1]) / 6)), b[0]))
+        for i, g in enumerate(groups):
+            _page_for(doc, dw, boxes, g, report, f"Model {i + 1}")
+        dw.stats["model_drawings"] = len(groups)
     return True
 
 
@@ -572,9 +638,11 @@ def main():
     elif plan_missing_from_sheets(dw):
         # 2026-11-11: sheets came out as a title-block strip with the plan outside every viewport frame.
         # The plan must never be silently lost: draw model space as its own page, first.
+        before = doc.page_count
         if model_page(doc, dw, report):
-            doc.move_page(doc.page_count - 1, 0)
-            report["pages"].insert(0, report["pages"].pop())
+            for i in range(doc.page_count - before):      # the model page(s) go first, in their order
+                doc.move_page(doc.page_count - 1, 0)
+                report["pages"].insert(0, report["pages"].pop())
             dw.stats["model_fallback"] = True
     if doc.page_count == 0:
         only3d = all(e.get("type") in ("3DSOLID", "REGION", "BODY", "MESH", "SURFACE", "POLYLINE3D", "MTEXT", "VIEWPORT") for e in dw.d.get("entities", []))
