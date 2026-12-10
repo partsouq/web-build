@@ -110,3 +110,12 @@ def test_one_drawing_with_a_stray_object_stays_one_page(tmp_path):
     ents = _grid_plan(0, 0) + [line(90000, 90000, 90001, 90001)]
     rep = run(tmp_path, drawing(ents))
     assert len(rep["pages"]) == 1 and rep["pages"][0]["height_mm"] > 700
+
+
+def test_drawings_held_in_one_big_block_are_split(tmp_path):
+    """10 Dec 2026: 12 MB plans kept every drawing inside one block; it must still split, page by page."""
+    inner = _grid_plan(0, 0, owner="BB") + _grid_plan(1000, 0, owner="BB") + _grid_plan(2000, 0, owner="BB")
+    d = drawing(inner + [{"type": "INSERT", "layer": "0", "ownerBlockRecordSoftId": "1F", "name": "PLAN", "insertionPoint": {"x": 0, "y": 0}}])
+    d["tables"]["BLOCK_RECORD"]["entries"].append({"name": "PLAN", "handle": "BB", "basePoint": {"x": 0, "y": 0}})
+    rep = run(tmp_path, d)
+    assert len(rep["pages"]) == 3

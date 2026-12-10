@@ -155,6 +155,12 @@ class Painter:
     def line(self, pts, color, width=0.3, closed=False, fill=None):
         if len(pts) < 2: return
         q = [pymupdf.Point(*self.to_page(*p)) for p in pts]
+        # 10 Dec 2026: a page shows one drawing of model space; lines wholly outside it are not drawn
+        # (a big DWG drew its whole plan again for every page and ran past the time limit).
+        if self.clip is not None:
+            xs = [a.x for a in q]; ys = [a.y for a in q]
+            r = self.clip
+            if max(xs) < r.x0 or min(xs) > r.x1 or max(ys) < r.y0 or min(ys) > r.y1: return
         if closed: q.append(q[0])
         self.shape.draw_polyline(q)
         self.shape.finish(color=color, fill=fill, width=width, closePath=closed and fill is not None, fill_opacity=0.35 if fill else 1)
@@ -415,7 +421,10 @@ def _collect_one(dw, e, mat, out, depth, cap):
         if b and depth < 2:
             bx, by = P(b.get("basePoint"))
             local = T(*ip) @ R(float(e.get("rotation") or 0)) @ S(float(e.get("xScale") or 1), float(e.get("yScale") or 1)) @ T(-bx, -by)
-            collect_points(dw, dw.by_owner.get(b.get("handle"), [])[:400], mat @ local, out, depth + 1, cap)
+            inner = dw.by_owner.get(b.get("handle"), [])
+            # an even sample across the whole block, not its first 400 objects; up to 2000 (10 Dec 2026: a plan held
+            # in one big block looked like one drawing, so its several drawings were not split)
+            collect_points(dw, inner[::max(1, len(inner) // 2000)], mat @ local, out, depth + 1, cap)
         else:
             out.append(mat.p(*ip))
 

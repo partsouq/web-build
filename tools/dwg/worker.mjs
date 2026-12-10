@@ -88,7 +88,7 @@ async function convert(job, dir) {
   const t0 = Date.now();
   const { db, reader } = await readDwg(bytes);
   fs.writeFileSync(js, toJson(db));
-  const r = spawnSync("python3", [path.join(HERE, "dwg2pdf.py"), js, pdf, rep, path.join(dir, "preview.jpg")], { encoding: "utf8", maxBuffer: 1 << 20, timeout: 10 * 60 * 1000 });
+  const r = spawnSync("python3", [path.join(HERE, "dwg2pdf.py"), js, pdf, rep, path.join(dir, "preview.jpg")], { encoding: "utf8", maxBuffer: 1 << 20, timeout: 18 * 60 * 1000 });   // 10 Dec 2026: 12 MB plans need more than 10 minutes
   if (r.status !== 0 || !fs.existsSync(pdf)) throw new Error("Drawing the DWG failed" + (r.status === null ? " (took too long)" : failReason(r.stderr)));
   const report = JSON.parse(fs.readFileSync(rep, "utf8"));
   // a kept-alive connection can be closed by the server during a long conversion: retry the upload
