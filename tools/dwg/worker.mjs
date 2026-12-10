@@ -8,6 +8,9 @@
 // This repository is public, so the log never shows file names, links or drawing content: job ids only.
 // LibreDWG is GPL-3.0; it runs here, on our build server, and is never sent to users' browsers.
 import { Dwg_File_Type, LibreDwg } from "@mlightcad/libredwg-web";
+// 10 Dec 2026: a newer LibreDWG build, tried only when the current one cannot open a file (12 sheets of one
+// upload failed with "out of WASM memory" on 0.8.4, even one by one and with small files).
+import { Dwg_File_Type as Dwg_File_Type_New, LibreDwg as LibreDwgNew } from "libredwg-new";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -56,17 +59,34 @@ function toJson(db) {
   return JSON.stringify(out, (k, v) => (DROP.has(k) ? undefined : typeof v === "bigint" ? Number(v) : v));
 }
 
-async function convert(lib, job, dir) {
+// A fresh LibreDWG for every file: after a file it cannot read, the same instance can fail on the next one.
+const LIBS = [
+  { name: "0.8.4", create: () => LibreDwg.create(path.join(HERE, "node_modules/@mlightcad/libredwg-web/wasm/")), type: Dwg_File_Type.DWG },
+  { name: "0.9.11", create: () => LibreDwgNew.create(path.join(HERE, "node_modules/libredwg-new/wasm/")), type: Dwg_File_Type_New.DWG },
+];
+async function readDwg(bytes) {
+  let first = null;
+  for (const L of LIBS) {
+    try {
+      const lib = await L.create();
+      const dwg = lib.dwg_read_data(bytes, L.type);
+      if (!dwg) throw new Error("This DWG could not be opened (it may be damaged, password-protected or a very new version).");
+      const db = lib.convert(dwg);
+      try { lib.dwg_free(dwg); } catch (_) {}
+      if (!db?.entities?.length) throw new Error("The DWG opened but has no drawing content.");
+      return { db, reader: L.name };
+    } catch (e) { if (!first) first = e; }
+  }
+  throw first;
+}
+
+async function convert(job, dir) {
   const src = path.join(dir, "in.dwg"), js = path.join(dir, "in.json"), pdf = path.join(dir, "out.pdf"), rep = path.join(dir, "report.json");
   const res = await fetch(job.download_url).catch((e) => { throw new Error("download: " + (e.cause?.code || e.message)); });
   if (!res.ok) throw new Error(`download ${res.status}`);
   const bytes = new Uint8Array(await res.arrayBuffer());
   const t0 = Date.now();
-  const dwg = lib.dwg_read_data(bytes, Dwg_File_Type.DWG);
-  if (!dwg) throw new Error("This DWG could not be opened (it may be damaged, password-protected or a very new version).");
-  const db = lib.convert(dwg);
-  try { lib.dwg_free(dwg); } catch (_) {}
-  if (!db?.entities?.length) throw new Error("The DWG opened but has no drawing content.");
+  const { db, reader } = await readDwg(bytes);
   fs.writeFileSync(js, toJson(db));
   const r = spawnSync("python3", [path.join(HERE, "dwg2pdf.py"), js, pdf, rep, path.join(dir, "preview.jpg")], { encoding: "utf8", maxBuffer: 1 << 20, timeout: 10 * 60 * 1000 });
   if (r.status !== 0 || !fs.existsSync(pdf)) throw new Error("Drawing the DWG failed" + (r.status === null ? " (took too long)" : failReason(r.stderr)));
@@ -90,13 +110,12 @@ async function convert(lib, job, dir) {
     report: { pages: report.pages.map((p) => ({ width_mm: p.width_mm, height_mm: p.height_mm, viewports: p.viewports || 0 })),
               drawn: report.drawn, text: report.text, skipped: report.skipped_types, dwg_bytes: bytes.length,
               xref_blocks: report.xref_blocks, xref_inserts: report.xref_inserts, model_entities: report.model_entities,
-              viewports: report.viewports || null },
+              viewports: report.viewports || null, reader },
   };
 }
 
 (async () => {
   if (!FN) { console.log("worker not configured"); process.exit(1); }
-  const lib = await LibreDwg.create(path.join(HERE, "node_modules/@mlightcad/libredwg-web/wasm/"));
   let done = 0, failed = 0;
   while (Date.now() < DEADLINE) {
     let jobs = [];
@@ -105,7 +124,7 @@ async function convert(lib, job, dir) {
     for (const job of jobs) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dwg-"));
       try {
-        const out = await convert(lib, job, dir);
+        const out = await convert(job, dir);
         await call("done", { job_id: job.job_id, path: job.upload_path, ...out });
         console.log(`job ${job.job_id}: done, ${out.pages} page(s), ${out.seconds}s`);
         done++;
