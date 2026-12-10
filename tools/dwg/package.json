@@ -5,6 +5,7 @@
   "description": "Converts uploaded DWG files to vector PDF on the build server. GPL-3.0 because it uses LibreDWG.",
   "license": "GPL-3.0-or-later",
   "dependencies": {
-    "@mlightcad/libredwg-web": "0.8.4"
+    "@mlightcad/libredwg-web": "0.8.4",
+    "libredwg-new": "npm:@mlightcad/libredwg-web@0.9.11"
   }
 }
