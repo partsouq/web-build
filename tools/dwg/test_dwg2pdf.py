@@ -1,7 +1,7 @@
 """One bad object or one broken viewport must not fail a whole DWG (2026-11-11: 8 sheets of one
 upload failed with "Drawing the DWG failed"). Run: pip install ezdxf==1.4.4 pymupdf==1.28.2 pytest;
 python3 -m pytest tools/dwg/test_dwg2pdf.py"""
-import json, os, subprocess, sys
+import json, math, os, subprocess, sys
 
 import pytest
 
@@ -119,3 +119,17 @@ def test_drawings_held_in_one_big_block_are_split(tmp_path):
     d["tables"]["BLOCK_RECORD"]["entries"].append({"name": "PLAN", "handle": "BB", "basePoint": {"x": 0, "y": 0}})
     rep = run(tmp_path, d)
     assert len(rep["pages"]) == 3
+
+
+def test_view_centre_uses_target_point_far_from_origin():
+    # 2026-12-23: a plan billions of mm from the origin keeps its view target there; the view centre
+    # is measured from that target, so ignoring it left every sheet as an empty title block.
+    import dwg2pdf as d
+    v = {"targetPoint": {"x": -3.4e9, "y": 2.9e9, "z": 0}, "viewDirection": {"x": 0, "y": 0, "z": 1}}
+    cx, cy = d._view_center(v, (-4.0e8, 1.8e8), 0.0)
+    assert abs(cx - (-3.8e9)) < 1 and abs(cy - 3.08e9) < 1
+    # a quarter-turned view: the centre is turned back into world axes
+    cx, cy = d._view_center(v, (-1.8e8, -4.0e8), math.pi / 2)
+    assert abs(cx - (-3.4e9 - 4.0e8)) < 1 and abs(cy - (2.9e9 + 1.8e8)) < 1
+    # no target: unchanged
+    assert d._view_center({}, (5.0, 6.0), 0.0) == (5.0, 6.0)
