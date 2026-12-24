@@ -161,6 +161,7 @@ class Painter:
             xs = [a.x for a in q]; ys = [a.y for a in q]
             r = self.clip
             if max(xs) < r.x0 or min(xs) > r.x1 or max(ys) < r.y0 or min(ys) > r.y1: return
+            if (max(xs) - min(xs)) < 0.02 and (max(ys) - min(ys)) < 0.02: return   # too small to see
         if closed: q.append(q[0])
         self.shape.draw_polyline(q)
         self.shape.finish(color=color, fill=fill, width=width, closePath=closed and fill is not None, fill_opacity=0.35 if fill else 1)
@@ -354,7 +355,9 @@ def draw_entities(dw, ents, mat, painter, ink, depth, layer_of_insert=None):
                         painter.line([mat.p(*land), mat.p(land[0] + dv[0] * dl, land[1] + dv[1] * dl)], col)
                 if e.get("hasMText") and e.get("textContent"):
                     x, y = P(e.get("textAnchor") or e.get("contentBasePosition") or {})
-                    h = float(e.get("textHeight") or 2.5) * float(e.get("contentScale") or 1)
+                    # 2026-12-23: the leader's text height is already the drawn height (the scale is
+                    # applied to it in the file); multiplying by contentScale made labels 150x too big.
+                    h = float(e.get("textHeight") or 0) or 2.5 * float(e.get("contentScale") or 1)
                     ang = float(e.get("textRotation") or 0)
                     dx, dy = P(e.get("textDirection") or {})
                     if (dx or dy) and not ang: ang = math.atan2(dy, dx)
@@ -549,12 +552,45 @@ def _vp_ok(v):
         return False
 
 
+def _view_center(v, dc, twist):
+    """World point at the centre of a viewport: the view centre is measured in the view's own
+    (display) axes, from the target point, turned by the view twist."""
+    tp = v.get("targetPoint") or v.get("viewTarget")
+    vd = v.get("viewDirection") or {}
+    if not isinstance(tp, dict): return dc
+    dx, dy, dz = (float(vd.get(k) or 0) for k in ("x", "y", "z"))
+    plan_view = not vd or (dz > 0 and abs(dx) <= 1e-6 * abs(dz) and abs(dy) <= 1e-6 * abs(dz))
+    tx, ty = P(tp)
+    if not (plan_view and math.isfinite(tx) and math.isfinite(ty)): return dc
+    c, s_ = math.cos(-twist), math.sin(-twist)
+    return (tx + dc[0] * c - dc[1] * s_, ty + dc[0] * s_ + dc[1] * c)
+
+
 def _draw_viewport(dw, page, v, to_page, u):
     """Model space seen through one viewport, clipped to the viewport frame."""
     cx, cy = P(v["viewportCenter"]); vw, vh = float(v["width"]), float(v["height"])
-    vc = P(v.get("displayCenter") or v.get("viewCenter") or {})
+    dc = P(v.get("displayCenter") or v.get("viewCenter") or {})
     zoom = vh / float(v.get("viewHeight") or vh or 1)
-    twist = float(v.get("twistAngle") or v.get("viewTwistAngle") or 0)
+    tw = v.get("twistAngle", v.get("viewTwistAngle"))
+    # 2026-12-23: the view centre is measured from the viewport's target point. Most drawings keep the
+    # target at 0,0, but a plan drawn far from the origin keeps it there, and ignoring it left every
+    # sheet as an empty title block. When the file does not give the view twist, the quarter turn
+    # that puts the most of the model inside the frame is used.
+    cands = [float(tw)] if tw is not None else [0.0, math.pi / 2, -math.pi / 2, math.pi]
+    best = None
+    if len(cands) > 1:
+        mp = dw.stats.get("_model_pts")
+        if mp is None:
+            mp = []; collect_points(dw, dw.by_owner.get(dw.model_handle, []), M(), mp, cap=20000)
+            dw.stats["_model_pts"] = mp
+        for twc in cands:
+            vc = _view_center(v, dc, twc)
+            m = T(cx, cy) @ R(twc) @ S(zoom, zoom) @ T(-vc[0], -vc[1])
+            n = sum(1 for q in mp if abs(m.p(*q)[0] - cx) <= vw / 2 and abs(m.p(*q)[1] - cy) <= vh / 2)
+            if best is None or n > best[0]: best = (n, twc, vc)
+        twist, vc = best[1], best[2]
+    else:
+        twist = cands[0]; vc = _view_center(v, dc, twist)
     m = T(cx, cy) @ R(twist) @ S(zoom, zoom) @ T(-vc[0], -vc[1])
     r0 = to_page(cx - vw / 2, cy + vh / 2); r1 = to_page(cx + vw / 2, cy - vh / 2)
     clip = pymupdf.Rect(r0, r1)
@@ -592,15 +628,25 @@ def layout_pages(doc, dw, report):
         if not content_vps and len(paper_ents) < 3: continue
         pts = []; collect_points(dw, paper_ents, M(), pts)
         content_vps = [v for v in content_vps if _vp_ok(v)]
+        vp_pts = []
         for v in content_vps:
             cx, cy = P(v["viewportCenter"]); w2, h2 = v["width"] / 2, v["height"] / 2
-            pts += [(cx - w2, cy - h2), (cx + w2, cy + h2)]
+            vp_pts += [(cx - w2, cy - h2), (cx + w2, cy + h2)]
+        pts += vp_pts
         lo, hi = lay.get("minLimit") or {}, lay.get("maxLimit") or {}
         if lo and hi and (hi.get("x", 0) - lo.get("x", 0)) > 0:
             pts += [P(lo), P(hi)]
         box = robust_box(pts)
         if not box: continue
         x0, y0, x1, y1 = box
+        # 2026-12-23: a viewport frame is the plan itself, never a stray point. With a large title block
+        # the outlier fence dropped the two frame corners and the plan was placed off the page.
+        # Only frames that touch the sheet count; a spare viewport parked far off the sheet does not.
+        bw, bh = x1 - x0, y1 - y0
+        for i in range(0, len(vp_pts), 2):
+            (ax, ay), (bx, by) = vp_pts[i], vp_pts[i + 1]
+            if bx < x0 - bw or ax > x1 + bw or by < y0 - bh or ay > y1 + bh: continue
+            x0, y0, x1, y1 = min(x0, ax), min(y0, ay), max(x1, bx), max(y1, by)
         pw, ph = (x1 - x0) * unit_mm, (y1 - y0) * unit_mm
         k = 1.0
         if max(pw, ph) < 280: k = 420.0 / max(pw, ph)  # tiny paper units: lift to A3
@@ -657,6 +703,7 @@ def main():
         only3d = all(e.get("type") in ("3DSOLID", "REGION", "BODY", "MESH", "SURFACE", "POLYLINE3D", "MTEXT", "VIEWPORT") for e in dw.d.get("entities", []))
         raise SystemExit("This DWG holds a 3D model with no 2D plan to read." if only3d else "This DWG has no drawing content to read.")
     doc.save(out, garbage=3, deflate=True)
+    dw.stats.pop("_model_pts", None)
     report.update(dw.stats)
     if len(sys.argv) > 4:
         try:  # small preview of sheet 1 (about 1000 px wide) for the admin check
