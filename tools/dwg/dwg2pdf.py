@@ -656,6 +656,7 @@ def layout_pages(doc, dw, report):
         u = unit_mm * k  # mm per paper unit
         to_page = lambda x, y, x0=x0, y0=y0, u=u, ph=ph: ((x - x0) * u * MM, (ph - (y - y0) * u) * MM)
         # model space seen through each viewport, clipped to the viewport frame
+        vp_before = len(dw.stats.get("viewports", []))
         for v in content_vps:
             try:
                 _draw_viewport(dw, page, v, to_page, u)
@@ -665,7 +666,9 @@ def layout_pages(doc, dw, report):
         p = Painter(page, to_page); p.unit_scale = u * MM
         draw_entities(dw, paper_ents, M(), p, (0, 0, 0), 0)
         p.flush()
-        report["pages"].append({"name": lay.get("layoutName"), "width_mm": round(pw), "height_mm": round(ph), "viewports": len(content_vps)})
+        vp_drawn = sum((x.get("inside") or 0) for x in dw.stats.get("viewports", [])[vp_before:])
+        report["pages"].append({"name": lay.get("layoutName"), "width_mm": round(pw), "height_mm": round(ph), "viewports": len(content_vps),
+                                "plan_inside": vp_drawn})
         made += 1
     return made
 
@@ -699,6 +702,21 @@ def main():
                 doc.move_page(doc.page_count - 1, 0)
                 report["pages"].insert(0, report["pages"].pop())
             dw.stats["model_fallback"] = True
+    # 29 Dec 2026: never leave pages the take-off cannot use. A page with nothing on it is dropped; and when
+    # the plan had to be drawn from model space, a sheet whose viewports show none of the plan (only the
+    # empty frame and title block) is dropped too, so the customer is not charged for empty pages.
+    drop = []
+    for i in range(doc.page_count):
+        pg = doc[i]
+        meta = report["pages"][i] if i < len(report["pages"]) else {}
+        blank = not pg.get_drawings() and not pg.get_text().strip()
+        frame_only = dw.stats.get("model_fallback") and meta.get("viewports") and not meta.get("plan_inside")
+        if (blank or frame_only) and doc.page_count - len(drop) > 1:
+            drop.append(i)
+    for i in reversed(drop):
+        doc.delete_page(i)
+        report["pages"].pop(i)
+    if drop: dw.stats["dropped_empty_pages"] = len(drop)
     if doc.page_count == 0:
         only3d = all(e.get("type") in ("3DSOLID", "REGION", "BODY", "MESH", "SURFACE", "POLYLINE3D", "MTEXT", "VIEWPORT") for e in dw.d.get("entities", []))
         raise SystemExit("This DWG holds a 3D model with no 2D plan to read." if only3d else "This DWG has no drawing content to read.")
