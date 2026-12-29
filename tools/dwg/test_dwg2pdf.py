@@ -82,7 +82,10 @@ def test_plan_outside_every_viewport_gets_its_own_page_first(tmp_path):
             e["viewCenter"] = {"x": 90000, "y": 90000}  # looks at an empty part of model space
     rep = run(tmp_path, d)
     assert rep["model_fallback"] is True
-    assert [p["name"] for p in rep["pages"]] == ["Model", "Sheet 1"]
+    # 29 Dec 2026: the sheet that shows none of the plan (empty frame + title block) is dropped,
+    # so the customer is not charged for an empty page
+    assert [p["name"] for p in rep["pages"]] == ["Model"]
+    assert rep["dropped_empty_pages"] == 1
     assert all(v["inside"] == 0 for v in rep["viewports"])
 
 
