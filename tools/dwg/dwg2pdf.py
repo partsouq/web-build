@@ -147,10 +147,25 @@ class Painter:
         self.page, self.to_page, self.clip = page, to_page, clip
         self.shape = page.new_shape()
         self.n = 0
+        self.parts = []
+
+    def _batch(self):
+        # 30 Dec 2026: PyMuPDF's Shape.commit re-wraps the page's whole content on every call, so committing
+        # every few thousand lines made a 2-million-line plan take 18 minutes (close to the time limit).
+        # Batches are now collected as text and written to the page once, in flush().
+        sh = self.shape
+        if sh.draw_cont: sh.finish()
+        if sh.totalcont or sh.text_cont: self.parts.append(sh.totalcont + sh.text_cont)
+        self.shape = self.page.new_shape()
 
     def flush(self):
-        self.shape.commit(overlay=True)
-        self.shape = self.page.new_shape()
+        self._batch()
+        if not self.parts: return
+        data = "".join(self.parts).encode()
+        self.parts = []
+        self.page.wrap_contents()
+        xref = pymupdf.TOOLS._insert_contents(self.page, b" ", True)
+        self.page.parent.update_stream(xref, data)
 
     def line(self, pts, color, width=0.3, closed=False, fill=None):
         if len(pts) < 2: return
@@ -166,7 +181,7 @@ class Painter:
         self.shape.draw_polyline(q)
         self.shape.finish(color=color, fill=fill, width=width, closePath=closed and fill is not None, fill_opacity=0.35 if fill else 1)
         self.n += 1
-        if self.n % 4000 == 0: self.flush()
+        if self.n % 4000 == 0: self._batch()
 
     def text(self, x, y, s, h, ang, color):
         if not s or not s.strip(): return
@@ -595,6 +610,17 @@ def _draw_viewport(dw, page, v, to_page, u):
     r0 = to_page(cx - vw / 2, cy + vh / 2); r1 = to_page(cx + vw / 2, cy - vh / 2)
     clip = pymupdf.Rect(r0, r1)
     if clip.is_empty or clip.is_infinite: raise ValueError("empty viewport frame")
+    # how much of the model really lands inside this viewport's frame. 30 Dec 2026: measured BEFORE
+    # drawing; a viewport that shows none of the model is not drawn at all (a 20 MB DWG drew its whole
+    # model three times, twice into empty frames, and took 18 minutes)
+    mp = dw.stats.get("_vp_pts")
+    if mp is None:
+        mp = []; collect_points(dw, dw.by_owner.get(dw.model_handle, []), M(), mp, cap=50000)
+        dw.stats["_vp_pts"] = mp
+    inside = sum(1 for q in mp if clip.contains(pymupdf.Point(*to_page(*m.p(*q)))))
+    if mp and not inside:
+        dw.stats.setdefault("viewports", []).append({"drawn": 0, "model_points": len(mp), "inside": 0, "skipped": True})
+        return
     sub = pymupdf.open(); sp = sub.new_page(width=page.rect.width, height=page.rect.height)
     pv = Painter(sp, to_page, clip=clip); pv.unit_scale = u * MM; pv.text_page = page
     frozen = set(v.get("frozenLayerIds") or [])
@@ -604,9 +630,6 @@ def _draw_viewport(dw, page, v, to_page, u):
         pv.flush()
     except Exception:
         sub.close(); raise
-    # how much of the model really lands inside this viewport's frame
-    mp = []; collect_points(dw, dw.by_owner.get(dw.model_handle, []), M(), mp, cap=50000)
-    inside = sum(1 for q in mp if clip.contains(pymupdf.Point(*to_page(*m.p(*q)))))
     dw.stats.setdefault("viewports", []).append({"drawn": dw.stats["drawn"] - before, "model_points": len(mp), "inside": inside})
     try:
         page.show_pdf_page(clip, sub, 0, clip=clip)
@@ -721,7 +744,7 @@ def main():
         only3d = all(e.get("type") in ("3DSOLID", "REGION", "BODY", "MESH", "SURFACE", "POLYLINE3D", "MTEXT", "VIEWPORT") for e in dw.d.get("entities", []))
         raise SystemExit("This DWG holds a 3D model with no 2D plan to read." if only3d else "This DWG has no drawing content to read.")
     doc.save(out, garbage=3, deflate=True)
-    dw.stats.pop("_model_pts", None)
+    dw.stats.pop("_model_pts", None); dw.stats.pop("_vp_pts", None)
     report.update(dw.stats)
     if len(sys.argv) > 4:
         try:  # small preview of sheet 1 (about 1000 px wide) for the admin check
