@@ -11,7 +11,7 @@ import { Dwg_File_Type, LibreDwg } from "@mlightcad/libredwg-web";
 // 10 Dec 2026: a newer LibreDWG build, tried only when the current one cannot open a file (12 sheets of one
 // upload failed with "out of WASM memory" on 0.8.4, even one by one and with small files).
 import { Dwg_File_Type as Dwg_File_Type_New, LibreDwg as LibreDwgNew } from "libredwg-new";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -80,15 +80,47 @@ async function readDwg(bytes) {
   throw first;
 }
 
+// A big DWG (over 6 MB) can need 6+ GB while it converts, so it runs alone: it waits for the other lanes to
+// finish their file, and no other file starts until it is done. Small files run side by side.
+const HEAVY_BYTES = 6 * 1024 * 1024;
+const gate = { active: 0, heavy: false, waiters: [] };
+function gateWake() { const w = gate.waiters.splice(0); w.forEach((f) => f()); }
+async function gateEnter(heavy) {
+  for (;;) {
+    if (heavy ? (gate.active === 0) : !gate.heavy) { gate.active++; if (heavy) gate.heavy = true; return; }
+    await new Promise((r) => gate.waiters.push(r));
+  }
+}
+function gateLeave(heavy) { gate.active--; if (heavy) gate.heavy = false; gateWake(); }
+
+// python3 dwg2pdf.py as a child process that does not block the other lanes; same result shape as spawnSync
+function runPy(args, timeoutMs) {
+  return new Promise((resolve) => {
+    const ch = spawn("python3", args, { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "", killed = false;
+    ch.stderr.on("data", (d) => { if (stderr.length < (1 << 20)) stderr += d; });
+    const t = setTimeout(() => { killed = true; ch.kill("SIGKILL"); }, timeoutMs);
+    ch.on("close", (code) => { clearTimeout(t); resolve({ status: killed ? null : code, stderr }); });
+    ch.on("error", (e) => { clearTimeout(t); resolve({ status: 1, stderr: String(e && e.message || e) }); });
+  });
+}
+
 async function convert(job, dir) {
   const src = path.join(dir, "in.dwg"), js = path.join(dir, "in.json"), pdf = path.join(dir, "out.pdf"), rep = path.join(dir, "report.json");
   const res = await fetch(job.download_url).catch((e) => { throw new Error("download: " + (e.cause?.code || e.message)); });
   if (!res.ok) throw new Error(`download ${res.status}`);
   const bytes = new Uint8Array(await res.arrayBuffer());
+  const heavy = bytes.length > HEAVY_BYTES;
+  await gateEnter(heavy);
+  try { return await convertBytes(job, dir, bytes, src, js, pdf, rep); } finally { gateLeave(heavy); }
+}
+
+async function convertBytes(job, dir, bytes, src, js, pdf, rep) {
   const t0 = Date.now();
   const { db, reader } = await readDwg(bytes);
   fs.writeFileSync(js, toJson(db));
-  const r = spawnSync("python3", [path.join(HERE, "dwg2pdf.py"), js, pdf, rep, path.join(dir, "preview.jpg")], { encoding: "utf8", maxBuffer: 1 << 20, timeout: 18 * 60 * 1000 });   // 10 Dec 2026: 12 MB plans need more than 10 minutes
+  // 30 Dec 2026: run asynchronously so several files convert side by side (see LANES)
+  const r = await runPy([path.join(HERE, "dwg2pdf.py"), js, pdf, rep, path.join(dir, "preview.jpg")], 18 * 60 * 1000);   // 10 Dec 2026: 12 MB plans need more than 10 minutes
   if (r.status !== 0 || !fs.existsSync(pdf)) throw new Error("Drawing the DWG failed" + (r.status === null ? " (took too long)" : failReason(r.stderr)));
   const report = JSON.parse(fs.readFileSync(rep, "utf8"));
   // a kept-alive connection can be closed by the server during a long conversion: retry the upload
@@ -114,29 +146,36 @@ async function convert(job, dir) {
   };
 }
 
+// 30 Dec 2026 (owner: "conversion is the biggest issue"): files used to convert one by one, so 21 sheets of
+// one upload took 16 minutes. Now LANES files convert side by side (the runner has 4 CPUs); each lane claims
+// one job at a time until nothing is left, so a big upload finishes in about a third of the time.
+const LANES = Math.max(1, Math.min(4, Number(process.env.DWG_LANES) || 3));
 (async () => {
   if (!FN) { console.log("worker not configured"); process.exit(1); }
-  let done = 0, failed = 0;
-  while (Date.now() < DEADLINE) {
-    let jobs = [];
-    try { ({ jobs } = await call("claim", { limit: 2 })); } catch (e) { console.log("claim failed, stopping this run"); break; }
-    if (!jobs?.length) break;
-    for (const job of jobs) {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dwg-"));
-      try {
-        const out = await convert(job, dir);
-        await call("done", { job_id: job.job_id, path: job.upload_path, ...out });
-        console.log(`job ${job.job_id}: done, ${out.pages} page(s), ${out.seconds}s`);
-        done++;
-      } catch (e) {
-        const msg = String(e?.message || e).slice(0, 300);
-        console.log(`job ${job.job_id}: failed`); if (process.env.DWG_DEBUG) console.log(msg);
-        await call("fail", { job_id: job.job_id, error: msg }).catch(() => {});
-        failed++;
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+  let done = 0, failed = 0, stop = false;
+  async function lane() {
+    while (!stop && Date.now() < DEADLINE) {
+      let jobs = [];
+      try { ({ jobs } = await call("claim", { limit: 1 })); } catch (e) { console.log("claim failed, stopping this lane"); stop = true; break; }
+      if (!jobs?.length) break;
+      for (const job of jobs) {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dwg-"));
+        try {
+          const out = await convert(job, dir);
+          await call("done", { job_id: job.job_id, path: job.upload_path, ...out });
+          console.log(`job ${job.job_id}: done, ${out.pages} page(s), ${out.seconds}s`);
+          done++;
+        } catch (e) {
+          const msg = String(e?.message || e).slice(0, 300);
+          console.log(`job ${job.job_id}: failed`); if (process.env.DWG_DEBUG) console.log(msg);
+          await call("fail", { job_id: job.job_id, error: msg }).catch(() => {});
+          failed++;
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
       }
     }
   }
+  await Promise.all(Array.from({ length: LANES }, (_, i) => new Promise((r) => setTimeout(r, i * 1500)).then(lane)));
   console.log(`finished: ${done} converted, ${failed} failed`);
 })().catch((e) => { console.log("worker error:", String(e?.message || e).slice(0, 200)); process.exit(1); });
