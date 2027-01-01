@@ -128,12 +128,14 @@ async function convertBytes(job, dir, bytes, src, js, pdf, rep) {
     // 1 Jan 2027 (owner): second reader. Some DWGs (e.g. AutoCAD 2007 single line diagrams) open in
     // libredwg with "no drawing content"; libdxfrw reads them. dwg2dxf writes a DXF, dxf2json.py turns it
     // into the same JSON shape, and dwg2pdf.py draws it as before. Used only when libredwg fails.
-    if (!SECOND_READER || !fs.existsSync(SECOND_READER)) throw first;
+    if (!SECOND_READER || !fs.existsSync(SECOND_READER)) { console.log(`job ${job.job_id}: second reader not available`); throw first; }
     fs.writeFileSync(src, bytes);
     const dxf = path.join(dir, "in.dxf");
     const a = spawnSync(SECOND_READER, [src, "-v2010", dxf], { encoding: "utf8", maxBuffer: 1 << 20, timeout: 10 * 60 * 1000 });
+    console.log(`job ${job.job_id}: second reader exit ${a.status}${a.error ? " " + a.error.code : ""}${fs.existsSync(dxf) ? "" : " (no DXF)"}`);
     if (!fs.existsSync(dxf)) throw first;
     const b = spawnSync("python3", [path.join(HERE, "dxf2json.py"), dxf, js], { encoding: "utf8", maxBuffer: 1 << 20, timeout: 10 * 60 * 1000 });
+    console.log(`job ${job.job_id}: dxf2json exit ${b.status} ${(b.stdout || "").trim().slice(-80)} ${(b.stderr || "").trim().split("\n").pop().slice(0, 160)}`);
     if (b.status !== 0 || !fs.existsSync(js)) throw first;
     try { if (!(JSON.parse(b.stdout.trim().split("\n").pop()).entities > 0)) throw first; } catch (_) { throw first; }
     reader = "libdxfrw";

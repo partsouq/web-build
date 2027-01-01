@@ -77,5 +77,5 @@ jobs:
         env:
           DWG_WORKER_URL: https://mcwcvyuvlkmqsivnzvjy.supabase.co/functions/v1/dwg-worker
         run: |
-          if [ -x ~/dxfrw-bin/dwg2dxf ]; then export DWG2DXF=~/dxfrw-bin/dwg2dxf; fi
+          if [ -x "$HOME/dxfrw-bin/dwg2dxf" ]; then export DWG2DXF="$HOME/dxfrw-bin/dwg2dxf"; echo "second DWG reader ready"; else echo "second DWG reader missing"; fi
           node worker.mjs
