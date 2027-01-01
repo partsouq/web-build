@@ -53,9 +53,29 @@ jobs:
           npm ci --no-audit --no-fund
           pip install --quiet ezdxf==1.4.4 pymupdf==1.28.2
 
+      # 1 Jan 2027: second DWG reader (libdxfrw dwg2dxf, GPL) for files libredwg cannot read; built once, cached
+      - name: Cache second DWG reader
+        if: steps.peek.outputs.queued != '0'
+        id: dxfrw
+        uses: actions/cache@v4
+        with:
+          path: ~/dxfrw-bin
+          key: libdxfrw-1.1.0-rc1-${{ runner.os }}
+
+      - name: Build second DWG reader
+        if: steps.peek.outputs.queued != '0' && steps.dxfrw.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          git clone -q --depth 1 --branch 1.1.0-rc1 https://github.com/LibreCAD/libdxfrw.git /tmp/dxfrw
+          cmake -S /tmp/dxfrw -B /tmp/dxfrw/b -DCMAKE_BUILD_TYPE=Release > /dev/null
+          make -C /tmp/dxfrw/b -j"$(nproc)" dwg2dxf > /dev/null
+          mkdir -p ~/dxfrw-bin && cp /tmp/dxfrw/b/dwg2dxf/dwg2dxf ~/dxfrw-bin/
+
       - name: Convert queued DWG files
         if: steps.peek.outputs.queued != '0'
         working-directory: tools/dwg
         env:
           DWG_WORKER_URL: https://mcwcvyuvlkmqsivnzvjy.supabase.co/functions/v1/dwg-worker
-        run: node worker.mjs
+        run: |
+          if [ -x ~/dxfrw-bin/dwg2dxf ]; then export DWG2DXF=~/dxfrw-bin/dwg2dxf; fi
+          node worker.mjs
