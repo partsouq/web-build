@@ -60,6 +60,8 @@ function toJson(db) {
 }
 
 // A fresh LibreDWG for every file: after a file it cannot read, the same instance can fail on the next one.
+// second reader (libdxfrw dwg2dxf), built by the workflow; optional
+const SECOND_READER = process.env.DWG2DXF || "";
 const LIBS = [
   { name: "0.8.4", create: () => LibreDwg.create(path.join(HERE, "node_modules/@mlightcad/libredwg-web/wasm/")), type: Dwg_File_Type.DWG },
   { name: "0.9.11", create: () => LibreDwgNew.create(path.join(HERE, "node_modules/libredwg-new/wasm/")), type: Dwg_File_Type_New.DWG },
@@ -117,8 +119,25 @@ async function convert(job, dir) {
 
 async function convertBytes(job, dir, bytes, src, js, pdf, rep) {
   const t0 = Date.now();
-  const { db, reader } = await readDwg(bytes);
-  fs.writeFileSync(js, toJson(db));
+  let reader;
+  try {
+    const r0 = await readDwg(bytes);
+    reader = r0.reader;
+    fs.writeFileSync(js, toJson(r0.db));
+  } catch (first) {
+    // 1 Jan 2027 (owner): second reader. Some DWGs (e.g. AutoCAD 2007 single line diagrams) open in
+    // libredwg with "no drawing content"; libdxfrw reads them. dwg2dxf writes a DXF, dxf2json.py turns it
+    // into the same JSON shape, and dwg2pdf.py draws it as before. Used only when libredwg fails.
+    if (!SECOND_READER || !fs.existsSync(SECOND_READER)) throw first;
+    fs.writeFileSync(src, bytes);
+    const dxf = path.join(dir, "in.dxf");
+    const a = spawnSync(SECOND_READER, [src, "-v2010", dxf], { encoding: "utf8", maxBuffer: 1 << 20, timeout: 10 * 60 * 1000 });
+    if (!fs.existsSync(dxf)) throw first;
+    const b = spawnSync("python3", [path.join(HERE, "dxf2json.py"), dxf, js], { encoding: "utf8", maxBuffer: 1 << 20, timeout: 10 * 60 * 1000 });
+    if (b.status !== 0 || !fs.existsSync(js)) throw first;
+    try { if (!(JSON.parse(b.stdout.trim().split("\n").pop()).entities > 0)) throw first; } catch (_) { throw first; }
+    reader = "libdxfrw";
+  }
   // 30 Dec 2026: run asynchronously so several files convert side by side (see LANES)
   const r = await runPy([path.join(HERE, "dwg2pdf.py"), js, pdf, rep, path.join(dir, "preview.jpg")], 18 * 60 * 1000);   // 10 Dec 2026: 12 MB plans need more than 10 minutes
   if (r.status !== 0 || !fs.existsSync(pdf)) throw new Error("Drawing the DWG failed" + (r.status === null ? " (took too long)" : failReason(r.stderr)));
