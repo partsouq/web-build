@@ -67,7 +67,7 @@ jobs:
         continue-on-error: true
         run: |
           git clone -q --depth 1 --branch 1.1.0-rc1 https://github.com/LibreCAD/libdxfrw.git /tmp/dxfrw
-          cmake -S /tmp/dxfrw -B /tmp/dxfrw/b -DCMAKE_BUILD_TYPE=Release > /dev/null
+          cmake -S /tmp/dxfrw -B /tmp/dxfrw/b -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 > /dev/null
           make -C /tmp/dxfrw/b -j"$(nproc)" dwg2dxf > /dev/null
           mkdir -p ~/dxfrw-bin && cp /tmp/dxfrw/b/dwg2dxf/dwg2dxf ~/dxfrw-bin/
 
