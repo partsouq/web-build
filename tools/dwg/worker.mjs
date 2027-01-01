@@ -11,7 +11,7 @@ import { Dwg_File_Type, LibreDwg } from "@mlightcad/libredwg-web";
 // 10 Dec 2026: a newer LibreDWG build, tried only when the current one cannot open a file (12 sheets of one
 // upload failed with "out of WASM memory" on 0.8.4, even one by one and with small files).
 import { Dwg_File_Type as Dwg_File_Type_New, LibreDwg as LibreDwgNew } from "libredwg-new";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
